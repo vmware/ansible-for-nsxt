@@ -86,6 +86,7 @@ EXAMPLES = '''
       - '*.esp.vmware.com'
       - '*.prod.nsxti.vmware.com'
     state: present
+    id: "IPBlock_Tenant_1"
 '''
 
 RETURN = '''# '''
@@ -126,30 +127,41 @@ def get_custom_attributes(module, manager_url, mgr_username, mgr_password, valid
     return resp
 
 
-def get_context_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs, display_name):
+def get_context_from_id(module, manager_url, mgr_username, mgr_password, validate_certs, id):
     contexts = get_context(module, manager_url, mgr_username, mgr_password, validate_certs)
     for context in contexts['results']:
-        if context.__contains__('display_name') and context['display_name'] == display_name:
+        if 'id' in context and context['id'] == id:
             return context
     return None
 
-def get_custom_attributes_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs, value):
+def get_custom_attributes_from_id(module, manager_url, mgr_username, mgr_password, validate_certs, value):
     cust_attrbutes = get_custom_attributes(module, manager_url, mgr_username, mgr_password, validate_certs)
     for cust_attr in cust_attrbutes['results']:
         if 'attributes' in cust_attr:
             for attribute in cust_attr['attributes']:
                 for attr_value in attribute['value']:
+                    
                     if attr_value == value:
                         return attr_value
     return None
 
 
 def check_for_update(module, manager_url, mgr_username, mgr_password, validate_certs, context_params):
-    existing_services = get_context_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs,
-                                                       context_params['display_name'])
-    if existing_services is None:
+    existing_context = get_context_from_id(module, manager_url, mgr_username, mgr_password, validate_certs,
+                                                       context_params['id'])
+
+    if existing_context is None:
         return False
-    if existing_services['attributes'] != context_params['attributes']:
+    if "attributes" in existing_context:
+        if existing_context['attributes'][0]['value'] != context_params['attributes'][0]['value']:
+            return True
+    if "description" in existing_context:
+        if existing_context['description'] != context_params['description']:
+            return True
+    elif context_params['description'] is not None:
+        return True
+    
+    if existing_context['display_name'] != context_params['display_name']:
         return True
     return False
 
@@ -158,9 +170,9 @@ def main():
     argument_spec = vmware_argument_spec()
     argument_spec.update(display_name=dict(required=True, type='str'),
                          attributes=dict(required=True, type='list'),
-                         description=dict(required=False, type='list'),
-                         tags=dict(required=False, type='list'),
-                         state=dict(required=True, choices=['present', 'absent']))
+                         description=dict(required=False, type='str'),
+                         state=dict(required=True, choices=['present', 'absent']),
+                         id=dict(required=True, type='str'))
 
     module = AnsibleModule(argument_spec=argument_spec, supports_check_mode=True)
     context_params = get_context_params(module.params.copy())
@@ -171,20 +183,23 @@ def main():
     mgr_password = module.params['password']
     validate_certs = module.params['validate_certs']
     display_name = module.params['display_name']
+    id = module.params['id']
     manager_url = 'https://{}/policy/api/v1'.format(mgr_hostname)
 
-    context_dict = get_context_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs,
-                                                display_name)
+
+    context_dict = get_context_from_id(module, manager_url, mgr_username, mgr_password, validate_certs,id)
 
     service_id, revision = None, None
     if context_dict:
-        service_id = context_dict['display_name'].replace(" ", "_")
+        service_id = context_dict['id'].replace(" ", "_").replace("-", "_")
         revision = context_dict['_revision']
 
     if state == 'present':
         headers = dict(Accept="application/json")
         headers['Content-Type'] = 'application/json'
         updated = check_for_update(module, manager_url, mgr_username, mgr_password, validate_certs, context_params)
+
+
 
         if not updated:
             # add the block
@@ -193,7 +208,7 @@ def main():
 
             for attribute in context_params['attributes']:
                 for attr_value in attribute['value']:
-                    attribute_dict = get_custom_attributes_from_display_name(module, manager_url, mgr_username, mgr_password,
+                    attribute_dict = get_custom_attributes_from_id(module, manager_url, mgr_username, mgr_password,
                                                                  validate_certs,
                                                                  attr_value)
 
@@ -207,7 +222,65 @@ def main():
                         }
 
                         try:
-                            id = context_params['display_name'].replace(" ", "_")
+                            (rc, resp) = request(manager_url + '/infra/context-profiles/custom-attributes/default/?action=add',
+                                                 data=json.dumps(body_data).encode(), headers=headers,
+                                                 method='POST',
+                                                 url_username=mgr_username, url_password=mgr_password,
+                                                 validate_certs=validate_certs, ignore_errors=True)
+
+
+                        except Exception as err:
+                            module.fail_json(
+                                msg="Failed to add attribute. Request body [%s]. Error[%s]." % (
+                                context_params, to_native(err)))
+
+            body_data = {
+                'display_name': context_params['display_name'],
+                'attributes': context_params['attributes'],
+                'id': service_id,
+                'description': context_params['description']
+            }
+
+            try:
+                
+                if service_id:
+                    module.exit_json(changed=False, id=service_id,
+                                     message="context with display_name %s already exist." % module.params[
+                                         'display_name'])
+                id = context_params['id'].replace(" ", "_").replace("-", "_")
+                (rc, resp) = request(manager_url + '/infra/context-profiles/%s' % id, data=json.dumps(body_data).encode(), headers=headers,
+                                     method='PUT',
+                                     url_username=mgr_username, url_password=mgr_password,
+                                     validate_certs=validate_certs, ignore_errors=True)
+
+
+            except Exception as err:
+                module.fail_json(
+                    msg="Failed to !!!!! add Context. Request body [%s]. Error[%s]." % (context_params, to_native(err)))
+                
+            module.exit_json(changed=True, id=resp["id"], body=resp,
+                             message="Service with display name %s created." % context_params['display_name'])
+        else:
+            
+            if module.check_mode:
+                module.exit_json(changed=True, debug_out=str(json.dumps(context_params)), id='12345')
+
+            for attribute in context_params['attributes']:
+                for attr_value in attribute['value']:
+                    attribute_dict = get_custom_attributes_from_id(module, manager_url, mgr_username, mgr_password,
+                                                                 validate_certs,
+                                                                 attr_value)
+
+                    if not attribute_dict:
+                        body_data = {
+                            'key': "DOMAIN_NAME",
+                            'datatype': "STRING",
+                            'value': [
+                            attr_value
+                            ]
+                        }
+
+                        try:
                             (rc, resp) = request(manager_url + '/infra/context-profiles/custom-attributes/default/?action=add',
                                                  data=json.dumps(body_data).encode(), headers=headers,
                                                  method='POST',
@@ -221,35 +294,27 @@ def main():
                                 context_params, to_native(err)))
 
 
-            request_data = json.dumps(context_params)
             body_data = {
                 'display_name': context_params['display_name'],
                 'attributes': context_params['attributes'],
-                'id': context_params['display_name'].replace(" ", "_")
+                'id': service_id,
+                'description': context_params['description']
             }
 
             try:
-                if service_id:
-                    module.exit_json(changed=False, id=service_id,
-                                     message="context with display_name %s already exist." % module.params[
-                                         'display_name'])
-                id = context_params['display_name'].replace(" ", "_")
+                id = context_params['id'].replace(" ", "_").replace("-", "_")
                 (rc, resp) = request(manager_url + '/infra/context-profiles/%s' % id, data=json.dumps(body_data).encode(), headers=headers,
-                                     method='PUT',
+                                     method='PATCH',
                                      url_username=mgr_username, url_password=mgr_password,
                                      validate_certs=validate_certs, ignore_errors=True)
 
 
             except Exception as err:
                 module.fail_json(
-                    msg="Failed to add Context. Request body [%s]. Error[%s]." % (context_params, to_native(err)))
+                    msg="Failed to Update Context. Request body [%s]. Error[%s]." % (context_params, to_native(err)))
             #time.sleep(5)
-            module.exit_json(changed=True, id=resp["id"], body=resp,
-                             message="Service with display name %s created." % context_params['display_name'])
-        else:
-            id = context_dict['display_name'].replace(" ", "_")
-            module.fail_json(msg="Failed to create Service with id %s, as object already exists" % (
-            id, ))
+            module.exit_json(changed=True, id=resp, body=resp,
+                             message="Service with display name %s updated." % context_params['id'])
 
 
 

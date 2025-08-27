@@ -93,6 +93,7 @@ EXAMPLES = '''
         nested_service_path: "/infra/services/RDP"
         resource_type: "NestedServiceServiceEntry"
     state: present
+    id: "IPBlock_Tenant_1"
 '''
 
 RETURN = '''# '''
@@ -123,21 +124,63 @@ def get_services(module, manager_url, mgr_username, mgr_password, validate_certs
         module.fail_json(msg='Error accessing services. Error [%s]' % (to_native(err)))
     return resp
 
+def get_service_entries_from_id(module, manager_url, mgr_username, mgr_password, validate_certs, id):
+    try:
+        (rc, resp) = request(manager_url + '/infra/services/' + id + '/service-entries', headers=dict(Accept='application/json'),
+                             url_username=mgr_username, url_password=mgr_password, validate_certs=validate_certs,
+                             ignore_errors=True)
+    except Exception as err:
+        module.fail_json(msg='Error accessing services. Error [%s]' % (to_native(err)))
+    return resp
 
-def get_services_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs, display_name):
+
+def get_services_from_id(module, manager_url, mgr_username, mgr_password, validate_certs, id):
     services = get_services(module, manager_url, mgr_username, mgr_password, validate_certs)
+
     for service in services['results']:
-        if service.__contains__('display_name') and service['display_name'] == display_name:
-            return service
-    return None
+        if "id" in service and service['id'] == id:
+            service_entries = get_service_entries_from_id(module, manager_url, mgr_username, mgr_password, validate_certs, id)
+            return service, service_entries
+    return None, None
+
+def format_service_entries(service_entries):
+    entries_list = []
+    if service_entries:
+        for entries in service_entries:
+            entries_dict = {}
+            entries_dict['display_name'] = entries['display_name']
+            if "nested_service_path" in entries:
+                entries_dict['nested_service_path'] = entries['nested_service_path']
+            if "destination_ports" in entries:
+                entries_dict['destination_ports'] = sorted(entries['destination_ports'])
+            entries_dict['resource_type'] = entries['resource_type']
+            entries_list.append(entries_dict)
+        
+        entries_list = sorted(entries_list, key=lambda item: item['display_name'])
+        return entries_list
+    else:
+        return None
+
+
 
 
 def check_for_update(module, manager_url, mgr_username, mgr_password, validate_certs, service_params):
-    existing_services = get_services_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs,
-                                                       service_params['display_name'])
+    existing_services, service_entries = get_services_from_id(module, manager_url, mgr_username, mgr_password, validate_certs,service_params['id'])
+
     if existing_services is None:
         return False
-    if existing_services['service_entries'] != service_params['service_entries']:
+    if "service_entries" in existing_services:
+        existing_services_entries = format_service_entries(service_entries['results'])
+        service_params_entries = format_service_entries(service_params['service_entries'])
+        if existing_services_entries != service_params_entries:
+            return True
+    if "description" in existing_services:
+        if existing_services['description'] != service_params['description']:
+            return True
+    elif existing_services['description'] is not None:
+        return True
+    
+    if existing_services['display_name'] != service_params['display_name']:
         return True
     return False
 
@@ -146,9 +189,9 @@ def main():
     argument_spec = vmware_argument_spec()
     argument_spec.update(display_name=dict(required=True, type='str'),
                          service_entries=dict(required=True, type='list'),
-                         description=dict(required=False, type='list'),
-                         tags=dict(required=False, type='list'),
-                         state=dict(required=True, choices=['present', 'absent']))
+                         description=dict(required=False, type='str'),
+                         state=dict(required=True, choices=['present', 'absent']),
+                         id=dict(required=True, type='str'))
 
     module = AnsibleModule(argument_spec=argument_spec, supports_check_mode=True)
     service_params = get_service_params(module.params.copy())
@@ -158,22 +201,24 @@ def main():
     mgr_password = module.params['password']
     validate_certs = module.params['validate_certs']
     display_name = module.params['display_name']
+    id = module.params['id']
     manager_url = 'https://{}/policy/api/v1'.format(mgr_hostname)
 
-    # err_msg = 'NSX v9.0.0 and above do not support MP resources in nsxt_ip_blocks.py. Please use nsxt_policy_ip_block.py module.'
-    # validate_nsx_mp_support(module, manager_url, mgr_username, mgr_password, validate_certs, err_msg)
 
-    service_dict = get_services_from_display_name(module, manager_url, mgr_username, mgr_password, validate_certs,
-                                                display_name)
+    service_dict, entries_dict = get_services_from_id(module, manager_url, mgr_username, mgr_password, validate_certs,
+                                                id)
     service_id, revision = None, None
     if service_dict:
-        service_id = service_dict['display_name'].replace(" ", "_")
+        service_id = service_dict['id'].replace(" ", "_").replace("-", "_")
         revision = service_dict['_revision']
+
+    
 
     if state == 'present':
         headers = dict(Accept="application/json")
         headers['Content-Type'] = 'application/json'
         updated = check_for_update(module, manager_url, mgr_username, mgr_password, validate_certs, service_params)
+
 
         if not updated:
             # add the block
@@ -182,8 +227,9 @@ def main():
             request_data = json.dumps(service_params)
             body_data = {
                 'display_name': service_params['display_name'],
+                'description': service_params['description'],
                 'service_entries': service_params['service_entries'],
-                'id': service_params['display_name'].replace(" ", "_")
+                'id': service_id
             }
 
             try:
@@ -191,7 +237,7 @@ def main():
                     module.exit_json(changed=False, id=service_id,
                                      message="Service with display_name %s already exist." % module.params[
                                          'display_name'])
-                id = service_params['display_name'].replace(" ", "_")
+                id = service_params['id'].replace(" ", "_").replace("-", "_")
                 (rc, resp) = request(manager_url + '/infra/services/%s' % id, data=json.dumps(body_data).encode(), headers=headers,
                                      method='PUT',
                                      url_username=mgr_username, url_password=mgr_password,
@@ -205,10 +251,30 @@ def main():
             module.exit_json(changed=True, id=resp["id"], body=resp,
                              message="Service with display name %s created." % service_params['display_name'])
         else:
-            id = service_dict['display_name'].replace(" ", "_")
-            module.fail_json(msg="Failed to create Service with id %s, as object already exists" % (
-            id, ))
+            if module.check_mode:
+                module.exit_json(changed=True, debug_out=str(json.dumps(service_params)), id='12345')
+            request_data = json.dumps(service_params)
+            body_data = {
+                'display_name': service_params['display_name'],
+                'description': service_params['description'],
+                'service_entries': service_params['service_entries'],
+                'id': service_id
+            }
 
+            try:
+                id = service_params['id'].replace(" ", "_").replace("-", "_")
+                (rc, resp) = request(manager_url + '/infra/services/%s' % id, data=json.dumps(body_data).encode(), headers=headers,
+                                     method='PATCH',
+                                     url_username=mgr_username, url_password=mgr_password,
+                                     validate_certs=validate_certs, ignore_errors=True)
+
+
+            except Exception as err:
+                module.fail_json(
+                    msg="Failed to add Service 1. Request body [%s]. Error[%s]." % (service_params, to_native(err)))
+            #time.sleep(5)
+            module.exit_json(changed=True, id=resp, body=resp,
+                             message="Service with display name %s updated." % id)
 
 
     elif state == 'absent':
